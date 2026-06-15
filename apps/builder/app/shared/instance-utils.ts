@@ -64,6 +64,7 @@ import {
   findLocalStyleSourcesWithinInstances,
   getReparentDropTargetMutable,
   getInstanceOrCreateFragmentIfNecessary,
+  normalizeLegacySlotParentInSelectorMutable,
   wrapEditableChildrenAroundDropTargetMutable,
 } from "./tree-utils";
 import {
@@ -89,6 +90,7 @@ import { findClosestInstanceMatchingFragment } from "./matcher";
 import {
   findAvailableVariables,
   replaceDataSourcesInExpression,
+  rebindTreeVariablesMutable,
   restoreExpressionVariables,
   unsetExpressionVariables,
 } from "./data-variables";
@@ -106,6 +108,13 @@ import {
 import { getInstanceLabel } from "~/builder/shared/instance-label";
 import { $instanceTags } from "~/builder/features/style-panel/shared/model";
 import { reactPropsToStandardAttributes } from "@webstudio-is/react-sdk";
+import {
+  findSharedSlotIndex,
+  getSlotFragmentId,
+  isDirectSharedSlotChild,
+  prepareSlotReparentMutable,
+  type SharedSlotDetachResult,
+} from "./slot-utils";
 
 /**
  * structuredClone can be invoked on draft and throw error
@@ -269,25 +278,29 @@ export const insertInstanceChildrenMutable = (
     position: insertTarget.position === "after" ? "end" : insertTarget.position,
   };
   const metas = $registeredComponentMetas.get();
-  insertTarget =
+  let normalizedDropTarget =
     getInstanceOrCreateFragmentIfNecessary(data.instances, dropTarget) ??
-    insertTarget;
-  insertTarget =
+    dropTarget;
+  normalizedDropTarget =
     wrapEditableChildrenAroundDropTargetMutable(
       data.instances,
       data.props,
       metas,
-      dropTarget
-    ) ?? insertTarget;
-  const [parentInstanceId] = insertTarget.parentSelector;
+      normalizedDropTarget
+    ) ?? normalizedDropTarget;
+  const [parentInstanceId] = normalizedDropTarget.parentSelector;
   const parentInstance = data.instances.get(parentInstanceId);
   if (parentInstance === undefined) {
     return;
   }
-  if (dropTarget.position === "end") {
+  if (normalizedDropTarget.position === "end") {
     parentInstance.children.push(...children);
   } else {
-    parentInstance.children.splice(dropTarget.position, 0, ...children);
+    parentInstance.children.splice(
+      normalizedDropTarget.position,
+      0,
+      ...children
+    );
   }
 };
 
@@ -495,30 +508,27 @@ export const reparentInstanceMutable = (
   if (project === undefined) {
     return;
   }
+  sourceInstanceSelector = normalizeLegacySlotParentInSelectorMutable(
+    data.instances,
+    sourceInstanceSelector
+  );
   const initialSourceInstancePath = getInstancePath(
     sourceInstanceSelector,
     data.instances
   );
-  const sourceFragmentId =
-    initialSourceInstancePath?.[1]?.instance.component === "Fragment" &&
-    initialSourceInstancePath[2]?.instance.component === "Slot"
-      ? initialSourceInstancePath[1].instance.id
-      : undefined;
-  const targetSlot = data.instances.get(dropTarget.parentSelector[0]);
-  const isSameSharedSlotFragment =
-    sourceFragmentId !== undefined &&
-    targetSlot?.component === "Slot" &&
-    targetSlot.children[0]?.type === "id" &&
-    targetSlot.children[0].value === sourceFragmentId;
-  const sourceInstancePath = isSameSharedSlotFragment
-    ? (initialSourceInstancePath ?? [])
-    : detachSharedSlotContentMutable(data, initialSourceInstancePath ?? []);
+  const reparentSource = prepareSharedSlotReparentMutable(
+    data,
+    initialSourceInstancePath ?? [],
+    dropTarget
+  );
+  const sourceInstancePath = reparentSource.instancePath;
+  dropTarget = reparentSource.dropTarget;
   sourceInstanceSelector = sourceInstancePath[0]?.instanceSelector;
   if (sourceInstanceSelector === undefined) {
     return;
   }
   const [rootInstanceId] = sourceInstanceSelector;
-  // delect is target is one of own descendants
+  // detect if target is one of own descendants
   // prevent reparenting to avoid infinite loop
   const instanceDescendants = findTreeInstanceIds(
     data.instances,
@@ -529,19 +539,12 @@ export const reparentInstanceMutable = (
       return;
     }
   }
-  // try to use slot fragment as target instead of slot itself
-  const parentInstance = data.instances.get(dropTarget.parentSelector[0]);
-  if (
-    parentInstance?.component === portalComponent &&
-    parentInstance.children.length > 0 &&
-    parentInstance.children[0].type === "id"
-  ) {
-    const fragmentId = parentInstance.children[0].value;
-    dropTarget = {
-      parentSelector: [fragmentId, ...dropTarget.parentSelector],
-      position: dropTarget.position,
-    };
-  }
+  // Slot drops must target the shared Fragment before same-parent detection.
+  // Legacy slots may still store content directly under Slot, and delaying this
+  // normalization lets the first child look like the parent drop container.
+  dropTarget =
+    getInstanceOrCreateFragmentIfNecessary(data.instances, dropTarget) ??
+    dropTarget;
   // move within same parent
   if (sourceInstanceSelector[1] === dropTarget.parentSelector[0]) {
     const [parentId] = dropTarget.parentSelector;
@@ -568,12 +571,8 @@ export const reparentInstanceMutable = (
     return sourceInstanceSelector;
   }
   // move into another parent
-  const fragment = extractWebstudioFragment(data, rootInstanceId);
-  deleteInstanceMutable(
-    data,
-    getInstancePath(sourceInstanceSelector, data.instances)
-  );
-  // prepare drop target after deleting instance to recreate new slot fragment
+  // Prepare drop target before removing the instance so empty Slot fragments can
+  // be created or reused while the current tree is still intact.
   dropTarget =
     getReparentDropTargetMutable(
       data.instances,
@@ -581,26 +580,24 @@ export const reparentInstanceMutable = (
       $registeredComponentMetas.get(),
       dropTarget
     ) ?? dropTarget;
-  const { newInstanceIds } = insertWebstudioFragmentCopy({
-    data,
-    fragment,
-    availableVariables: findAvailableVariables({
-      ...data,
-      startingInstanceId: dropTarget.parentSelector[0],
-    }),
-    projectId: project.id,
-  });
+  removeMovedInstanceFromParentMutable(data, sourceInstancePath);
   const [newParentId] = dropTarget.parentSelector;
-  const newRootInstanceId =
-    newInstanceIds.get(rootInstanceId) ?? rootInstanceId;
   const newParent = data.instances.get(newParentId);
-  const newChild = { type: "id" as const, value: newRootInstanceId };
+  const newChild = { type: "id" as const, value: rootInstanceId };
   if (dropTarget.position === "end") {
     newParent?.children.push(newChild);
   } else {
     newParent?.children.splice(dropTarget.position, 0, newChild);
   }
-  return [newRootInstanceId, ...dropTarget.parentSelector];
+  rebindTreeVariablesMutable({
+    startingInstanceId: rootInstanceId,
+    pages: undefined,
+    instances: data.instances,
+    props: data.props,
+    dataSources: data.dataSources,
+    resources: data.resources,
+  });
+  return [rootInstanceId, ...dropTarget.parentSelector];
 };
 
 export const reparentInstance = (
@@ -632,6 +629,39 @@ const countInstanceChildReferences = (
   return count;
 };
 
+const removeMovedInstanceFromParentMutable = (
+  data: Omit<WebstudioData, "pages">,
+  instancePath: InstancePath
+) => {
+  const targetInstance = instancePath[0]?.instance;
+  const parentItem = instancePath[1];
+  const grandparentItem = instancePath[2];
+  if (targetInstance === undefined || parentItem === undefined) {
+    return;
+  }
+  const parentInstance = data.instances.get(parentItem.instance.id);
+  if (parentInstance === undefined) {
+    return;
+  }
+  removeByMutable(
+    parentInstance.children,
+    (child) => child.type === "id" && child.value === targetInstance.id
+  );
+  if (
+    parentInstance.component === "Fragment" &&
+    parentInstance.children.length === 0 &&
+    grandparentItem !== undefined &&
+    countInstanceChildReferences(data.instances, parentInstance.id) < 2
+  ) {
+    const grandparentInstance = data.instances.get(grandparentItem.instance.id);
+    removeByMutable(
+      grandparentInstance?.children ?? [],
+      (child) => child.type === "id" && child.value === parentInstance.id
+    );
+    data.instances.delete(parentInstance.id);
+  }
+};
+
 export const deleteInstanceMutable = (
   data: Omit<WebstudioData, "pages">,
   instancePath: undefined | InstancePath
@@ -639,6 +669,7 @@ export const deleteInstanceMutable = (
   if (instancePath === undefined) {
     return false;
   }
+  instancePath = normalizeLegacySlotInstancePathMutable(data, instancePath);
   const {
     instances,
     props,
@@ -750,30 +781,33 @@ const cloneSharedSlotFragmentMutable = (
   return newInstanceIds;
 };
 
+// Slot content contract:
+// - Slot children are shared content, stored under the Slot's Fragment child.
+// - Any edit that stays inside that Fragment must update all occurrences of
+//   the same Slot: insert, delete, reorder, wrap, duplicate, and reparent.
+// - Moving or copying content into a Slot makes it part of that shared content.
+// - Content becomes independent only when it crosses out of the Slot boundary.
+// - Unwrapping a direct Slot child crosses that boundary; unwrapping nested
+//   descendants inside the Fragment does not.
 export const detachSharedSlotChildrenMutable = (
   data: Omit<WebstudioData, "pages">,
   slotId: Instance["id"]
 ) => {
   const slot = data.instances.get(slotId);
-  const fragmentId =
-    slot?.children[0]?.type === "id" ? slot.children[0].value : undefined;
-  if (slot?.component !== "Slot" || fragmentId === undefined) {
+  const fragmentId = getSlotFragmentId(slot);
+  if (fragmentId === undefined) {
     return;
   }
   cloneSharedSlotFragmentMutable(data, slotId, fragmentId);
 };
 
-export const detachSharedSlotContentMutable = (
+const detachSharedSlotContentMutableWithMap = (
   data: Omit<WebstudioData, "pages">,
   instancePath: InstancePath
-) => {
-  const slotIndex = instancePath.findIndex(
-    (item, index) =>
-      item.instance.component === "Slot" &&
-      instancePath[index - 1]?.instance.component === "Fragment"
-  );
+): SharedSlotDetachResult => {
+  const slotIndex = findSharedSlotIndex(instancePath);
   if (slotIndex === -1) {
-    return instancePath;
+    return { instancePath };
   }
   const fragmentItem = instancePath[slotIndex - 1];
   const slotItem = instancePath[slotIndex];
@@ -783,7 +817,7 @@ export const detachSharedSlotContentMutable = (
     fragmentItem.instance.id
   );
   if (newInstanceIds === undefined) {
-    return instancePath;
+    return { instancePath };
   }
   const newInstanceSelector = instancePath[0].instanceSelector.map(
     (instanceId, index) =>
@@ -791,7 +825,104 @@ export const detachSharedSlotContentMutable = (
         ? (newInstanceIds.get(instanceId) ?? instanceId)
         : instanceId
   );
-  return getInstancePath(newInstanceSelector, data.instances) ?? instancePath;
+  return {
+    instancePath:
+      getInstancePath(newInstanceSelector, data.instances) ?? instancePath,
+    newInstanceIds,
+    fragmentId: fragmentItem.instance.id,
+    slotId: slotItem.instance.id,
+  };
+};
+
+const prepareSharedSlotReparentMutable = (
+  data: Omit<WebstudioData, "pages">,
+  instancePath: InstancePath,
+  dropTarget: DroppableTarget
+): { instancePath: InstancePath; dropTarget: DroppableTarget } => {
+  // Reparenting within the same Slot content should mutate the shared
+  // Fragment. Reparenting out of a Slot should detach, making the moved
+  // instance independent from future Slot content changes.
+  return prepareSlotReparentMutable({
+    instances: data.instances,
+    instancePath,
+    dropTarget,
+    detachSharedSlotContentMutable: (instancePath) =>
+      detachSharedSlotContentMutableWithMap(data, instancePath),
+  });
+};
+
+export const detachSharedSlotContentMutable = (
+  data: Omit<WebstudioData, "pages">,
+  instancePath: InstancePath
+) => {
+  return detachSharedSlotContentMutableWithMap(data, instancePath).instancePath;
+};
+
+export const normalizeLegacySlotInstancePathMutable = (
+  data: Omit<WebstudioData, "pages">,
+  instancePath: InstancePath
+) => {
+  const normalizedInstanceSelector = normalizeLegacySlotParentInSelectorMutable(
+    data.instances,
+    instancePath[0].instanceSelector
+  );
+  return (
+    getInstancePath(normalizedInstanceSelector, data.instances) ?? instancePath
+  );
+};
+
+const unwrapDirectSharedSlotChildWithSiblingsMutable = ({
+  data,
+  selectedItem,
+  fragmentItem,
+  slotItem,
+}: {
+  data: WebstudioData;
+  selectedItem: InstancePath[number];
+  fragmentItem: InstancePath[number];
+  slotItem: InstancePath[number];
+}) => {
+  if (
+    fragmentItem.instance.component !== "Fragment" ||
+    slotItem.instance.component !== "Slot" ||
+    fragmentItem.instance.children.length <= 1
+  ) {
+    return;
+  }
+  const slotParentId = slotItem.instanceSelector[1];
+  const slotParent = data.instances.get(slotParentId);
+  if (slotParent === undefined) {
+    return;
+  }
+  removeByMutable(
+    fragmentItem.instance.children,
+    (child) => child.type === "id" && child.value === selectedItem.instance.id
+  );
+  const slotPosition = slotParent.children.findIndex(
+    (child) => child.type === "id" && child.value === slotItem.instance.id
+  );
+  if (slotPosition === -1) {
+    return;
+  }
+  slotParent.children.splice(slotPosition + 1, 0, {
+    type: "id",
+    value: selectedItem.instance.id,
+  });
+  const nextSelectedInstanceSelector = [
+    selectedItem.instance.id,
+    ...slotItem.instanceSelector.slice(1),
+  ];
+  const matches = isTreeSatisfyingContentModel({
+    instances: data.instances,
+    props: data.props,
+    metas: $registeredComponentMetas.get(),
+    instanceSelector: nextSelectedInstanceSelector,
+  });
+  if (matches === false) {
+    toast.error("Cannot unwrap instance");
+    throw Error("Abort transaction");
+  }
+  return nextSelectedInstanceSelector;
 };
 
 export const unwrapInstanceMutable = ({
@@ -988,6 +1119,9 @@ export const canUnwrapInstance = (instancePath: InstancePath) => {
   ) {
     return false;
   }
+  if (parentItem.instance.component === "Slot") {
+    return true;
+  }
 
   // Check if the selected instance is rich text content (like Bold, Italic in Paragraph)
   const instances = $instances.get();
@@ -1046,11 +1180,11 @@ export const wrapInstance = (component: string, tag?: string) => {
 
   try {
     updateWebstudioData((data) => {
-      const detachedInstancePath = detachSharedSlotContentMutable(
+      const nextInstancePath = normalizeLegacySlotInstancePathMutable(
         data,
         instancePath
       );
-      const [selectedItem, parentItem] = detachedInstancePath;
+      const [selectedItem, parentItem] = nextInstancePath;
       if (parentItem === undefined) {
         return;
       }
@@ -1162,13 +1296,24 @@ export const convertInstance = (component: string, tag?: string) => {
   if (instancePath === undefined || instancePath.length === 1) {
     return;
   }
-  const [selectedItem] = instancePath;
-  const selectedInstance = selectedItem.instance;
-  const selectedInstanceSelector = selectedItem.instanceSelector;
   const metas = $registeredComponentMetas.get();
   const instanceTags = $instanceTags.get();
   try {
     updateWebstudioData((data) => {
+      const [initialSelectedItem] = instancePath;
+      if (initialSelectedItem.instance.component === "Slot") {
+        getInstanceOrCreateFragmentIfNecessary(data.instances, {
+          parentSelector: initialSelectedItem.instanceSelector,
+          position: "end",
+        });
+      }
+      const nextInstancePath = normalizeLegacySlotInstancePathMutable(
+        data,
+        instancePath
+      );
+      const [selectedItem] = nextInstancePath;
+      const selectedInstance = selectedItem.instance;
+      const selectedInstanceSelector = selectedItem.instanceSelector;
       if (selectedInstance.component === "Slot" && component !== "Slot") {
         detachSharedSlotChildrenMutable(data, selectedInstance.id);
       }
@@ -1222,17 +1367,36 @@ export const unwrapInstance = () => {
 
   try {
     updateWebstudioData((data) => {
-      const detachedInstancePath = detachSharedSlotContentMutable(
+      const initialInstancePath = normalizeLegacySlotInstancePathMutable(
         data,
         instancePath
       );
-      const [selectedItem, defaultParentItem] = detachedInstancePath;
-      const parentItem =
-        defaultParentItem?.instance.component === "Fragment" &&
-        detachedInstancePath[2]?.instance.component === "Slot"
-          ? detachedInstancePath[2]
-          : defaultParentItem;
+      const unwrapsDirectSlotChild =
+        isDirectSharedSlotChild(initialInstancePath);
+      const nextInstancePath = unwrapsDirectSlotChild
+        ? detachSharedSlotContentMutable(data, initialInstancePath)
+        : initialInstancePath;
+      const [selectedItem, defaultParentItem] = nextInstancePath;
+      // Unwrapping a direct Slot child places that child outside the Slot, so it
+      // intentionally leaves shared Slot content and must use the Slot item as
+      // the parent to replace.
+      const parentItem = unwrapsDirectSlotChild
+        ? nextInstancePath[2]
+        : defaultParentItem;
       if (parentItem === undefined) {
+        return;
+      }
+
+      const directSlotUnwrapSelector = unwrapsDirectSlotChild
+        ? unwrapDirectSharedSlotChildWithSiblingsMutable({
+            data,
+            selectedItem,
+            fragmentItem: defaultParentItem,
+            slotItem: parentItem,
+          })
+        : undefined;
+      if (directSlotUnwrapSelector !== undefined) {
+        selectInstance(directSlotUnwrapSelector);
         return;
       }
 
@@ -1273,7 +1437,7 @@ export const deleteSelectedInstance = () => {
   if (instancePath === undefined || instancePath.length === 1) {
     return;
   }
-  const [selectedItem, parentItem] = instancePath;
+  const [selectedItem] = instancePath;
   const selectedInstanceSelector = selectedItem.instanceSelector;
   const instances = $instances.get();
   if (!isComponentDetachable(selectedItem.instance.component)) {
@@ -1295,23 +1459,40 @@ export const deleteSelectedInstance = () => {
     }
   }
 
-  // find next selected instance
-  let newSelectedInstanceSelector: undefined | InstanceSelector;
-  const parentInstanceSelector = parentItem.instanceSelector;
-  const siblingIds = parentItem.instance.children
-    .filter((child) => child.type === "id")
-    .map((child) => child.value);
-  const position = siblingIds.indexOf(selectedItem.instance.id);
-  const siblingId = siblingIds[position + 1] ?? siblingIds[position - 1];
-  if (siblingId) {
-    // select next or previous sibling if possible
-    newSelectedInstanceSelector = [siblingId, ...parentInstanceSelector];
-  } else {
-    // fallback to parent
-    newSelectedInstanceSelector = parentInstanceSelector;
-  }
   updateWebstudioData((data) => {
-    if (deleteInstanceMutable(data, instancePath)) {
+    const normalizedInstancePath = normalizeLegacySlotInstancePathMutable(
+      data,
+      instancePath
+    );
+    const [normalizedSelectedItem, parentItem] = normalizedInstancePath;
+    if (parentItem === undefined) {
+      return;
+    }
+
+    // Find next selection after any legacy Slot normalization, otherwise the
+    // command can select a direct Slot child path that no longer exists.
+    let newSelectedInstanceSelector: undefined | InstanceSelector;
+    const parentInstanceSelector = parentItem.instanceSelector;
+    const siblingIds = parentItem.instance.children
+      .filter((child) => child.type === "id")
+      .map((child) => child.value);
+    const position = siblingIds.indexOf(normalizedSelectedItem.instance.id);
+    const siblingId = siblingIds[position + 1] ?? siblingIds[position - 1];
+    if (siblingId) {
+      // select next or previous sibling if possible
+      newSelectedInstanceSelector = [siblingId, ...parentInstanceSelector];
+    } else {
+      const grandparentItem = normalizedInstancePath[2];
+      // The Slot Fragment is an implementation detail and should never become
+      // the visible selection when deleting the last Slot child.
+      newSelectedInstanceSelector =
+        parentItem.instance.component === "Fragment" &&
+        grandparentItem?.instance.component === "Slot"
+          ? grandparentItem.instanceSelector
+          : parentInstanceSelector;
+    }
+
+    if (deleteInstanceMutable(data, normalizedInstancePath)) {
       selectInstance(newSelectedInstanceSelector);
     }
   });
